@@ -1,7 +1,7 @@
-
 # =========================================================
-# EDUBRIDGE SMART MVP — ClassSphere + EduBridge
+# EDUBRIDGE SMART MVP — ClassSphere Smart (Refactored)
 # Fichier unique : app.py
+# Version : 2.0 — Security Core isolé
 # =========================================================
 
 # =========================================================
@@ -22,9 +22,10 @@ from bson.objectid import ObjectId
 import bcrypt
 import folium
 from streamlit_folium import st_folium
+from pathlib import Path
 
 # =========================================================
-# CONFIGURATION
+# CONFIGURATION (inchangée)
 # =========================================================
 APP_NAME = "ClassSphere"
 SCHOOL_NAME = "oran"
@@ -47,7 +48,7 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 LEVELS = ["ابتدائي", "متوسط", "ثانوي"]
 
 # =========================================================
-# DATABASE (MongoDB Atlas)
+# DATABASE (MongoDB Atlas) — inchangé
 # =========================================================
 client = MongoClient(MONGO_URI)
 db = client[DATABASE_NAME]
@@ -63,6 +64,8 @@ messages_col = db["messages"]
 innovations_col = db["innovations"]
 verify_codes_col = db["verification_codes"]
 activity_col = db["activity"]
+audit_col = db["audit_logs"]          # جديد: سجل التدقيق
+login_attempts_col = db["login_attempts"]  # جديد: محاولات الدخول
 
 # =========================================================
 # INDEX
@@ -72,12 +75,21 @@ try:
     schools_col.create_index("code", unique=True)
     users_col.create_index("role")
     users_col.create_index("school_id")
+    audit_col.create_index([("user_id", 1), ("at", -1)])
+    audit_col.create_index([("entity_type", 1), ("entity_id", 1)])
 except Exception as e:
     print(f"[INDEX WARN] {e}")
 
+
 # =========================================================
-# SECURITY
 # =========================================================
+# ⚠️  SECURITY CORE  —  كل الأمان هنا
+# =========================================================
+# =========================================================
+
+# ---------------------------------------------------------
+# 1) PASSWORD & CRYPTO
+# ---------------------------------------------------------
 def hash_password(p: str) -> str:
     return bcrypt.hashpw(p.encode(), bcrypt.gensalt()).decode()
 
@@ -90,16 +102,226 @@ def verify_password(p: str, h: str) -> bool:
 def gen_code() -> str:
     return str(random.randint(100000, 999999))
 
-def log_activity(user_id, action: str):
+def valid_email(e: str) -> bool:
+    return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", e or ""))
+
+def valid_password(p: str):
+    if len(p) < 8:
+        return False, "كلمة المرور قصيرة جداً (8 أحرف على الأقل)"
+    if not any(c.isdigit() for c in p):
+        return False, "يجب أن تحتوي كلمة المرور على رقم"
+    return True, ""
+
+# ---------------------------------------------------------
+# 2) FILE VALIDATION
+# ---------------------------------------------------------
+ALLOWED_EXT = {".pdf", ".png", ".jpg", ".jpeg", ".docx", ".pptx",
+               ".xlsx", ".txt", ".mp4", ".mp3", ".zip"}
+
+def validate_file(original_name: str):
+    ext = Path(original_name).suffix.lower()
+    if ext not in ALLOWED_EXT:
+        raise ValueError(f"نوع الملف غير مسموح: {ext}")
+    return ext
+
+def save_upload(file_bytes: bytes, original_name: str, owner_id: str) -> str:
+    ext = validate_file(original_name)
+    folder = os.path.join(UPLOAD_DIR, str(owner_id))
+    os.makedirs(folder, exist_ok=True)
+    safe = f"{len(os.listdir(folder)):04d}{ext}"
+    path = os.path.join(folder, safe)
+    with open(path, "wb") as f:
+        f.write(file_bytes)
+    return path
+
+# ---------------------------------------------------------
+# 3) RBAC — Role → Permissions
+# ---------------------------------------------------------
+PERMISSIONS = {
+    "admin": {"*"},
+
+    "ministry": {
+        "view_national", "view_wilaya", "view_innovation",
+        "view_reports",
+    },
+
+    "directorate": {
+        "view_wilaya", "view_national", "view_reports",
+    },
+
+    "director": {
+        "manage_school", "approve_user", "manage_users",
+        "manage_classrooms", "manage_timetable",
+        "manage_lessons_view", "manage_exams_view",
+        "manage_attendance_view", "manage_results_view",
+        "view_reports", "view_innovation", "manage_innovation",
+    },
+
+    "teacher": {
+        "manage_lessons", "manage_exams", "grade_manual",
+        "mark_attendance", "view_classroom_results",
+        "view_innovation", "manage_innovation",
+    },
+
+    "student": {
+        "view_own_lessons", "submit_exam",
+        "view_own_results", "view_own_attendance",
+    },
+
+    "parent": {
+        "view_child", "view_own_results",
+        "view_own_attendance", "send_message",
+    },
+
+    "inspector": {
+        "view_school", "view_wilaya",
+        "manage_inspector_notes", "manage_resources",
+        "view_innovation", "manage_innovation",
+    },
+
+    "staff": {
+        "manage_own_tasks", "view_own_attendance",
+        "manage_own_documents", "send_request",
+    },
+
+    "innovation": {
+        "view_innovation", "manage_innovation",
+        "view_national",
+    },
+}
+
+def role_has(role: str, permission: str) -> bool:
+    perms = PERMISSIONS.get(role, set())
+    return "*" in perms or permission in perms
+
+# ---------------------------------------------------------
+# 4) ABAC — Data Scope
+#    يحدد "على ماذا" تنطبق الصلاحية
+# ---------------------------------------------------------
+def can(user, action: str, target: dict = None) -> bool:
+    """
+    can(user, 'manage_lessons')  → boolean
+    can(user, 'view_classroom_results', {'classroom_id': ...})  → يتحقق من النطاق
+    """
+    if not user:
+        return False
+    role = user.get("role", "")
+    if not role_has(role, action):
+        return False
+
+    # قيود ABAC إضافية
+    if action in ("manage_lessons", "manage_exams",
+                  "grade_manual", "mark_attendance",
+                  "view_classroom_results"):
+        # يجب أن يكون الأستاذ مسؤولاً عن القسم
+        if target and target.get("classroom_id"):
+            cls = classrooms_col.find_one({"_id": target["classroom_id"]})
+            if not cls:
+                return False
+            # الأستاذ مخوّل إن كان school_id نفسه
+            if cls.get("school_id") != user.get("school_id"):
+                return False
+
+    if action in ("view_own_results", "view_own_attendance"):
+        if target and target.get("student_id"):
+            if role == "student" and str(target["student_id"]) != str(user["_id"]):
+                return False
+            if role == "parent":
+                children = user.get("extra", {}).get("children", [])
+                if str(target["student_id"]) not in [str(c) for c in children]:
+                    return False
+
+    if action == "view_child":
+        if target and target.get("child_id"):
+            children = user.get("extra", {}).get("children", [])
+            if str(target["child_id"]) not in [str(c) for c in children]:
+                return False
+
+    return True
+
+# ---------------------------------------------------------
+# 5) AUDIT LOG
+# ---------------------------------------------------------
+def audit(user, action: str, entity_type: str = None,
+          entity_id=None, old=None, new=None, status: str = "ok"):
     try:
-        activity_col.insert_one({
-            "user_id": user_id,
+        audit_col.insert_one({
+            "user_id": user["_id"] if user else None,
+            "user_email": user["email"] if user else None,
+            "user_role": user["role"] if user else None,
             "action": action,
+            "entity_type": entity_type,
+            "entity_id": str(entity_id) if entity_id else None,
+            "old_values": old,
+            "new_values": new,
+            "status": status,
             "at": datetime.utcnow(),
         })
     except Exception:
         pass
 
+# ---------------------------------------------------------
+# 6) LOGIN POLICY — محاولات فاشلة + قفل مؤقت
+# ---------------------------------------------------------
+MAX_LOGIN_ATTEMPTS = 5
+LOCK_MINUTES = 15
+
+def is_locked(email: str) -> bool:
+    rec = login_attempts_col.find_one({"email": email.lower().strip()})
+    if not rec:
+        return False
+    locked_until = rec.get("locked_until")
+    if locked_until and locked_until > datetime.utcnow():
+        return True
+    return False
+
+def register_failed_attempt(email: str):
+    email = email.lower().strip()
+    rec = login_attempts_col.find_one({"email": email})
+    if rec:
+        count = rec.get("count", 0) + 1
+        update = {"count": count, "last_attempt": datetime.utcnow()}
+        if count >= MAX_LOGIN_ATTEMPTS:
+            update["locked_until"] = datetime.utcnow() + timedelta(minutes=LOCK_MINUTES)
+        login_attempts_col.update_one({"email": email}, {"$set": update})
+    else:
+        login_attempts_col.insert_one({
+            "email": email,
+            "count": 1,
+            "last_attempt": datetime.utcnow(),
+        })
+
+def clear_failed_attempts(email: str):
+    login_attempts_col.delete_one({"email": email.lower().strip()})
+
+# ---------------------------------------------------------
+# 7) SESSION POLICY — إنهاء الجلسة عند الخمول
+# ---------------------------------------------------------
+SESSION_IDLE_MINUTES = 120
+
+def touch_session():
+    st.session_state["last_activity"] = datetime.utcnow()
+
+def check_session_valid() -> bool:
+    last = st.session_state.get("last_activity")
+    if not last:
+        return True
+    if datetime.utcnow() - last > timedelta(minutes=SESSION_IDLE_MINUTES):
+        return False
+    return True
+
+# ---------------------------------------------------------
+# 8) DENY — واجهة موحّدة لرفض الوصول
+# ---------------------------------------------------------
+def deny(message: str = "ليس لديك صلاحية الوصول إلى هذه الصفحة"):
+    st.error(f"🚫 {message}")
+    audit(st.session_state.get("user"), "access_denied",
+          entity_type="page", status="denied")
+    st.stop()
+
+def require(user, action: str, target: dict = None, message: str = None):
+    if not can(user, action, target):
+        deny(message or "ليس لديك صلاحية لتنفيذ هذه العملية")
 # =========================================================
 # EMAIL
 # =========================================================
@@ -132,8 +354,9 @@ def send_verification_code(to: str, code: str) -> bool:
     """
     return send_email(to, f"{APP_NAME} — رمز التحقق", body)
 
+
 # =========================================================
-# AUTHENTIFICATION
+# AUTHENTIFICATION (مع Login Policy + Audit)
 # =========================================================
 def find_user_by_email(email: str):
     return users_col.find_one({"email": email.lower().strip()})
@@ -158,19 +381,33 @@ def create_user(email, password, full_name, role, school_id=None,
     }
     res = users_col.insert_one(doc)
     doc["_id"] = res.inserted_id
+    audit(doc, "user_created", entity_type="user", entity_id=doc["_id"])
     return doc, None
 
 def login(email, password):
+    email = email.lower().strip()
+
+    # فحص القفل
+    if is_locked(email):
+        return None, f"الحساب مقفل مؤقتاً. حاول بعد {LOCK_MINUTES} دقيقة"
+
     u = find_user_by_email(email)
     if not u:
+        register_failed_attempt(email)
         return None, "بيانات خاطئة"
+
     if not verify_password(password, u["password_hash"]):
+        register_failed_attempt(email)
         return None, "بيانات خاطئة"
+
     if u["status"] == "pending":
         return None, "الحساب في انتظار موافقة مدير المؤسسة"
     if u["status"] == "disabled":
         return None, "الحساب معطّل"
-    log_activity(u["_id"], "login")
+
+    clear_failed_attempts(email)
+    audit(u, "login", entity_type="user", entity_id=u["_id"])
+    touch_session()
     return u, None
 
 def issue_verification(email: str) -> str:
@@ -199,7 +436,7 @@ def verify_code(email: str, code: str) -> bool:
     return True
 
 def ensure_admin():
-    """Crée le compte admin principal s'il n'existe pas"""
+    """Compte admin principal (inchangé)"""
     if not find_user_by_email(ADMIN_EMAIL):
         create_user(
             ADMIN_EMAIL, ADMIN_PASSWORD,
@@ -212,7 +449,7 @@ def ensure_admin():
         )
 
 def ensure_demo_school():
-    """Crée une école de démonstration si aucune n'existe"""
+    """École de démonstration (inchangée)"""
     if schools_col.count_documents({}) == 0:
         school_id = schools_col.insert_one({
             "name": "مؤسسة تجريبية - وهران",
@@ -223,7 +460,7 @@ def ensure_demo_school():
             "lng": -0.6308,
             "created_at": datetime.utcnow(),
         }).inserted_id
-        # Créer un directeur de démo
+
         if not find_user_by_email("director@demo.dz"):
             create_user(
                 "director@demo.dz", "director123456",
@@ -234,7 +471,7 @@ def ensure_demo_school():
                 {"email": "director@demo.dz"},
                 {"$set": {"email_verified": True, "status": "active"}}
             )
-        # Créer un enseignant de démo
+
         if not find_user_by_email("teacher@demo.dz"):
             create_user(
                 "teacher@demo.dz", "teacher123456",
@@ -245,7 +482,7 @@ def ensure_demo_school():
                 {"email": "teacher@demo.dz"},
                 {"$set": {"email_verified": True, "status": "active"}}
             )
-        # Créer un élève de démo
+
         if not find_user_by_email("student@demo.dz"):
             create_user(
                 "student@demo.dz", "student123456",
@@ -257,9 +494,11 @@ def ensure_demo_school():
                 {"$set": {"email_verified": True, "status": "active"}}
             )
 
-# Initialisation au démarrage
+# Initialisation au démarrage (inchangée)
 ensure_admin()
 ensure_demo_school()
+
+
 # =========================================================
 # MODELS — USERS
 # =========================================================
@@ -269,17 +508,24 @@ def list_pending_users(school_id):
         "status": "pending",
     }))
 
-def approve_user(user_id):
+def approve_user(user_id, actor=None):
+    old = users_col.find_one({"_id": user_id})
     users_col.update_one({"_id": user_id}, {"$set": {"status": "active"}})
+    audit(actor, "user_approved", entity_type="user",
+          entity_id=user_id, old={"status": old.get("status") if old else None},
+          new={"status": "active"})
 
-def reject_user(user_id):
+def reject_user(user_id, actor=None):
     users_col.update_one({"_id": user_id}, {"$set": {"status": "disabled"}})
+    audit(actor, "user_rejected", entity_type="user", entity_id=user_id)
 
-def disable_user(user_id):
+def disable_user(user_id, actor=None):
     users_col.update_one({"_id": user_id}, {"$set": {"status": "disabled"}})
+    audit(actor, "user_disabled", entity_type="user", entity_id=user_id)
 
-def reactivate_user(user_id):
+def reactivate_user(user_id, actor=None):
     users_col.update_one({"_id": user_id}, {"$set": {"status": "active"}})
+    audit(actor, "user_reactivated", entity_type="user", entity_id=user_id)
 
 def list_school_users(school_id, role=None):
     q = {"school_id": school_id}
@@ -287,11 +533,13 @@ def list_school_users(school_id, role=None):
         q["role"] = role
     return list(users_col.find(q))
 
-def link_parent_child(parent_id, student_id):
+def link_parent_child(parent_id, student_id, actor=None):
     users_col.update_one(
         {"_id": parent_id},
         {"$addToSet": {"extra.children": student_id}}
     )
+    audit(actor, "parent_child_linked", entity_type="user",
+          entity_id=parent_id, new={"child": str(student_id)})
 
 def get_user_by_id(user_id):
     try:
@@ -299,16 +547,19 @@ def get_user_by_id(user_id):
     except Exception:
         return None
 
+
 # =========================================================
 # MODELS — SCHOOLS
 # =========================================================
-def create_school(name, wilaya, level, code, lat=None, lng=None):
+def create_school(name, wilaya, level, code, lat=None, lng=None, actor=None):
     doc = {
         "name": name, "wilaya": wilaya, "level": level, "code": code,
         "lat": lat, "lng": lng,
         "created_at": datetime.utcnow(),
     }
-    return schools_col.insert_one(doc).inserted_id
+    sid = schools_col.insert_one(doc).inserted_id
+    audit(actor, "school_created", entity_type="school", entity_id=sid)
+    return sid
 
 def list_schools(wilaya=None, level=None):
     q = {}
@@ -324,10 +575,11 @@ def get_school(school_id):
     except Exception:
         return schools_col.find_one({"_id": school_id})
 
+
 # =========================================================
 # MODELS — CLASSROOMS
 # =========================================================
-def create_classroom(school_id, name, level, teacher_id=None):
+def create_classroom(school_id, name, level, teacher_id=None, actor=None):
     doc = {
         "school_id": school_id,
         "name": name,
@@ -336,31 +588,38 @@ def create_classroom(school_id, name, level, teacher_id=None):
         "students": [],
         "created_at": datetime.utcnow(),
     }
-    return classrooms_col.insert_one(doc).inserted_id
+    cid = classrooms_col.insert_one(doc).inserted_id
+    audit(actor, "classroom_created", entity_type="classroom", entity_id=cid)
+    return cid
 
 def list_classrooms(school_id):
     return list(classrooms_col.find({"school_id": school_id}))
 
-def add_student_to_class(classroom_id, student_id):
+def add_student_to_class(classroom_id, student_id, actor=None):
     classrooms_col.update_one(
         {"_id": classroom_id},
         {"$addToSet": {"students": student_id}}
     )
+    audit(actor, "student_added_to_class", entity_type="classroom",
+          entity_id=classroom_id, new={"student_id": str(student_id)})
 
-def remove_student_from_class(classroom_id, student_id):
+def remove_student_from_class(classroom_id, student_id, actor=None):
     classrooms_col.update_one(
         {"_id": classroom_id},
         {"$pull": {"students": student_id}}
     )
+    audit(actor, "student_removed_from_class", entity_type="classroom",
+          entity_id=classroom_id, old={"student_id": str(student_id)})
 
 def get_student_classrooms(student_id):
     return list(classrooms_col.find({"students": student_id}))
+
 
 # =========================================================
 # MODELS — LESSONS
 # =========================================================
 def create_lesson(teacher_id, classroom_id, subject, title, content,
-                  file_path=None, video_url=None):
+                  file_path=None, video_url=None, actor=None):
     doc = {
         "teacher_id": teacher_id,
         "classroom_id": classroom_id,
@@ -371,7 +630,10 @@ def create_lesson(teacher_id, classroom_id, subject, title, content,
         "video_url": video_url,
         "created_at": datetime.utcnow(),
     }
-    return lessons_col.insert_one(doc).inserted_id
+    lid = lessons_col.insert_one(doc).inserted_id
+    audit(actor, "lesson_created", entity_type="lesson", entity_id=lid,
+          new={"title": title, "classroom_id": str(classroom_id)})
+    return lid
 
 def list_lessons(classroom_id):
     return list(lessons_col.find({"classroom_id": classroom_id})
@@ -381,11 +643,12 @@ def list_teacher_lessons(teacher_id):
     return list(lessons_col.find({"teacher_id": teacher_id})
                 .sort("created_at", -1))
 
+
 # =========================================================
 # MODELS — EXAMS
 # =========================================================
 def create_exam(teacher_id, classroom_id, subject, title,
-                duration_min, questions, published=True):
+                duration_min, questions, published=True, actor=None):
     doc = {
         "teacher_id": teacher_id,
         "classroom_id": classroom_id,
@@ -396,7 +659,10 @@ def create_exam(teacher_id, classroom_id, subject, title,
         "published": published,
         "created_at": datetime.utcnow(),
     }
-    return exams_col.insert_one(doc).inserted_id
+    eid = exams_col.insert_one(doc).inserted_id
+    audit(actor, "exam_created", entity_type="exam", entity_id=eid,
+          new={"title": title, "classroom_id": str(classroom_id)})
+    return eid
 
 def list_classroom_exams(classroom_id, published_only=True):
     q = {"classroom_id": classroom_id}
@@ -404,7 +670,7 @@ def list_classroom_exams(classroom_id, published_only=True):
         q["published"] = True
     return list(exams_col.find(q).sort("created_at", -1))
 
-def submit_exam(exam_id, student_id, answers):
+def submit_exam(exam_id, student_id, answers, actor=None):
     exam = exams_col.find_one({"_id": exam_id})
     if not exam:
         return None
@@ -426,13 +692,21 @@ def submit_exam(exam_id, student_id, answers):
         "manual_done": False,
         "submitted_at": datetime.utcnow(),
     }
-    return submissions_col.insert_one(doc).inserted_id
+    sid = submissions_col.insert_one(doc).inserted_id
+    audit(actor, "exam_submitted", entity_type="exam_submission",
+          entity_id=sid, new={"exam_id": str(exam_id), "score": auto_score})
+    return sid
 
-def grade_manual(submission_id, score):
+def grade_manual(submission_id, score, actor=None):
+    old = submissions_col.find_one({"_id": submission_id})
     submissions_col.update_one(
         {"_id": submission_id},
         {"$set": {"manual_score": score, "manual_done": True}}
     )
+    audit(actor, "manual_graded", entity_type="exam_submission",
+          entity_id=submission_id,
+          old={"manual_score": old.get("manual_score") if old else None},
+          new={"manual_score": score})
 
 def list_submissions(exam_id):
     return list(submissions_col.find({"exam_id": exam_id}))
@@ -444,10 +718,11 @@ def student_results(student_id):
     return list(submissions_col.find({"student_id": student_id})
                 .sort("submitted_at", -1))
 
+
 # =========================================================
 # MODELS — ATTENDANCE
 # =========================================================
-def mark_attendance(student_id, classroom_id, status, date_str):
+def mark_attendance(student_id, classroom_id, status, date_str, actor=None):
     existing = attendance_col.find_one({
         "student_id": student_id,
         "date": date_str,
@@ -457,6 +732,9 @@ def mark_attendance(student_id, classroom_id, status, date_str):
             {"_id": existing["_id"]},
             {"$set": {"status": status}}
         )
+        audit(actor, "attendance_updated", entity_type="attendance",
+              entity_id=existing["_id"],
+              old={"status": existing.get("status")}, new={"status": status})
         return existing["_id"]
     doc = {
         "student_id": student_id,
@@ -465,7 +743,10 @@ def mark_attendance(student_id, classroom_id, status, date_str):
         "date": date_str,
         "created_at": datetime.utcnow(),
     }
-    return attendance_col.insert_one(doc).inserted_id
+    aid = attendance_col.insert_one(doc).inserted_id
+    audit(actor, "attendance_marked", entity_type="attendance",
+          entity_id=aid, new={"status": status, "date": date_str})
+    return aid
 
 def student_attendance(student_id):
     return list(attendance_col.find({"student_id": student_id})
@@ -477,10 +758,11 @@ def classroom_attendance(classroom_id, date_str=None):
         q["date"] = date_str
     return list(attendance_col.find(q))
 
+
 # =========================================================
 # MODELS — MESSAGES
 # =========================================================
-def send_message(from_id, to_id, subject, body):
+def send_message(from_id, to_id, subject, body, actor=None):
     doc = {
         "from_id": from_id,
         "to_id": to_id,
@@ -489,7 +771,10 @@ def send_message(from_id, to_id, subject, body):
         "read": False,
         "created_at": datetime.utcnow(),
     }
-    return messages_col.insert_one(doc).inserted_id
+    mid = messages_col.insert_one(doc).inserted_id
+    audit(actor, "message_sent", entity_type="message", entity_id=mid,
+          new={"to_id": str(to_id)})
+    return mid
 
 def list_inbox(user_id):
     return list(messages_col.find({"to_id": user_id})
@@ -502,11 +787,12 @@ def list_sent(user_id):
 def mark_message_read(message_id):
     messages_col.update_one({"_id": message_id}, {"$set": {"read": True}})
 
+
 # =========================================================
 # MODELS — INNOVATION
 # =========================================================
 def create_innovation(author_id, title, problem, solution,
-                      subject=None, level=None, wilaya=None):
+                      subject=None, level=None, wilaya=None, actor=None):
     doc = {
         "author_id": author_id,
         "title": title,
@@ -522,7 +808,9 @@ def create_innovation(author_id, title, problem, solution,
         "created_at": datetime.utcnow(),
         "reviews": [],
     }
-    return innovations_col.insert_one(doc).inserted_id
+    iid = innovations_col.insert_one(doc).inserted_id
+    audit(actor, "innovation_created", entity_type="innovation", entity_id=iid)
+    return iid
 
 def list_innovations(status=None, subject=None, wilaya=None):
     q = {}
@@ -534,13 +822,18 @@ def list_innovations(status=None, subject=None, wilaya=None):
         q["wilaya"] = wilaya
     return list(innovations_col.find(q).sort("created_at", -1))
 
-def update_innovation_status(innovation_id, new_status):
+def update_innovation_status(innovation_id, new_status, actor=None):
+    old = innovations_col.find_one({"_id": innovation_id})
     innovations_col.update_one(
         {"_id": innovation_id},
         {"$set": {"status": new_status}}
     )
+    audit(actor, "innovation_status_updated", entity_type="innovation",
+          entity_id=innovation_id,
+          old={"status": old.get("status") if old else None},
+          new={"status": new_status})
 
-def add_innovation_review(innovation_id, reviewer_id, rating, note):
+def add_innovation_review(innovation_id, reviewer_id, rating, note, actor=None):
     innovations_col.update_one(
         {"_id": innovation_id},
         {"$push": {"reviews": {
@@ -550,6 +843,9 @@ def add_innovation_review(innovation_id, reviewer_id, rating, note):
             "at": datetime.utcnow(),
         }}}
     )
+    audit(actor, "innovation_review_added", entity_type="innovation",
+          entity_id=innovation_id, new={"rating": rating})
+
 
 # =========================================================
 # MODELS — REPORTS / STATS
@@ -587,35 +883,6 @@ def national_stats():
         "approved_innovations": innovations_col.count_documents({"status": "approved"}),
         "pending": users_col.count_documents({"status": "pending"}),
     }
-
-# =========================================================
-# HELPERS — FILES
-# =========================================================
-ALLOWED_EXT = {".pdf", ".png", ".jpg", ".jpeg", ".docx", ".pptx",
-               ".xlsx", ".txt", ".mp4", ".mp3", ".zip"}
-
-def save_upload(file_bytes, original_name, owner_id):
-    from pathlib import Path
-    ext = Path(original_name).suffix.lower()
-    if ext not in ALLOWED_EXT:
-        raise ValueError("نوع الملف غير مسموح")
-    folder = os.path.join(UPLOAD_DIR, str(owner_id))
-    os.makedirs(folder, exist_ok=True)
-    safe = f"{len(os.listdir(folder)):04d}{ext}"
-    path = os.path.join(folder, safe)
-    with open(path, "wb") as f:
-        f.write(file_bytes)
-    return path
-
-def valid_email(e):
-    return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", e or ""))
-
-def valid_password(p):
-    if len(p) < 8:
-        return False, "كلمة المرور قصيرة جداً (8 أحرف على الأقل)"
-    if not any(c.isdigit() for c in p):
-        return False, "يجب أن تحتوي كلمة المرور على رقم"
-    return True, ""
 # =========================================================
 # UI — AUTHENTIFICATION
 # =========================================================
@@ -661,7 +928,6 @@ def render_auth():
         level = st.selectbox("المستوى", LEVELS, key="su_level")
         subject = st.text_input("المادة (للأستاذ)", key="su_subject")
 
-        # قائمة المؤسسات
         schools = list_schools()
         school_options = {"— اختر مؤسسة —": None}
         for s in schools:
@@ -699,10 +965,12 @@ def render_auth():
             else:
                 st.error("رمز غير صحيح أو منتهي")
 
+
 # =========================================================
 # UI — DIRECTOR (مدير المؤسسة)
 # =========================================================
 def render_director(user):
+    require(user, "manage_school")
     st.title("🏫 فضاء مدير المؤسسة")
     school_id = user["school_id"]
     school = get_school(school_id)
@@ -721,11 +989,11 @@ def render_director(user):
             st.markdown(f"**{p['full_name']}** — `{p['role']}` — {p['email']}")
             c1, c2 = st.columns(2)
             if c1.button("✅ موافقة", key=f"ok_{p['_id']}"):
-                approve_user(p["_id"])
+                approve_user(p["_id"], actor=user)
                 st.success("تمت الموافقة")
                 st.rerun()
             if c2.button("❌ رفض", key=f"no_{p['_id']}"):
-                reject_user(p["_id"])
+                reject_user(p["_id"], actor=user)
                 st.error("تم الرفض")
                 st.rerun()
 
@@ -752,7 +1020,7 @@ def render_director(user):
         level = st.selectbox("المستوى", ["1", "2", "3", "4", "5"], key="new_class_level")
         if st.button("إضافة", key="btn_add_class"):
             if name:
-                create_classroom(school_id, name, level)
+                create_classroom(school_id, name, level, actor=user)
                 st.success("تم إنشاء القسم")
                 st.rerun()
 
@@ -768,7 +1036,7 @@ def render_director(user):
                 sname = st.selectbox("التلميذ", list(stu_names.keys()), key="add_stu_name")
                 sid = stu_names[sname]["_id"]
                 if st.button("إضافة", key="btn_add_stu"):
-                    add_student_to_class(cid, sid)
+                    add_student_to_class(cid, sid, actor=user)
                     st.success("تمت الإضافة")
                     st.rerun()
             else:
@@ -786,12 +1054,16 @@ def render_director(user):
         c5.metric("الدروس", stats["lessons"])
         c6.metric("قيد الانتظار", stats["pending"])
 
+
 # =========================================================
-# UI — TEACHER (الأستاذ)
+# UI — TEACHER (الأستاذ) — محروس + Data Scope
 # =========================================================
 def render_teacher(user):
+    require(user, "manage_lessons")
     st.title("👨‍🏫 فضاء الأستاذ")
     school_id = user["school_id"]
+
+    # Data Scope: الأستاذ يرى فقط أقسام مؤسسته
     classrooms = list_classrooms(school_id)
     if not classrooms:
         st.warning("لا توجد أقسام بعد. تواصل مع المدير.")
@@ -820,7 +1092,7 @@ def render_teacher(user):
                     except Exception as e:
                         st.error(f"خطأ في الملف: {e}")
                 create_lesson(user["_id"], cid, subject, title, content,
-                              fpath, video or None)
+                              fpath, video or None, actor=user)
                 st.success("تم نشر الدرس")
                 st.rerun()
             else:
@@ -870,7 +1142,7 @@ def render_teacher(user):
         if st.button("نشر الاختبار", key="btn_publish_exam"):
             if title:
                 create_exam(user["_id"], cid, subject, title,
-                            int(duration), questions, published=True)
+                            int(duration), questions, published=True, actor=user)
                 st.success("تم نشر الاختبار")
                 st.rerun()
             else:
@@ -896,7 +1168,7 @@ def render_teacher(user):
                 key=f"ms_{s['_id']}"
             )
             if st.button("حفظ", key=f"sb_{s['_id']}"):
-                grade_manual(s["_id"], score)
+                grade_manual(s["_id"], score, actor=user)
                 st.success("تم الحفظ")
                 st.rerun()
 
@@ -921,7 +1193,7 @@ def render_teacher(user):
                 )
             if st.button("حفظ الحضور", key="btn_save_att"):
                 for sid, status in statuses.items():
-                    mark_attendance(sid, cid, status, str(date_str))
+                    mark_attendance(sid, cid, status, str(date_str), actor=user)
                 st.success("تم حفظ الحضور")
 
     # ---- Results ----
@@ -944,10 +1216,12 @@ def render_teacher(user):
                     f"| يدوي: {r.get('manual_score') or '—'}"
                 )
 
+
 # =========================================================
-# UI — STUDENT (التلميذ)
+# UI — STUDENT (التلميذ) — محروس + ABAC
 # =========================================================
 def render_student(user):
+    require(user, "view_own_lessons")
     st.title("🎒 فضاء التلميذ")
     classrooms = get_student_classrooms(user["_id"])
     classroom_ids = [c["_id"] for c in classrooms]
@@ -999,12 +1273,13 @@ def render_student(user):
                 )
                 answers.append(choice)
             if st.button("تسليم", key=f"sub_{e['_id']}"):
-                submit_exam(e["_id"], user["_id"], answers)
+                submit_exam(e["_id"], user["_id"], answers, actor=user)
                 st.success("تم التسليم")
                 st.rerun()
 
-    # ---- Results ----
+    # ---- Results (ABAC: only own) ----
     with tabs[2]:
+        require(user, "view_own_results", {"student_id": user["_id"]})
         results = student_results(user["_id"])
         if not results:
             st.info("لا توجد نتائج بعد")
@@ -1016,18 +1291,21 @@ def render_student(user):
                 f"| يدوي: {r.get('manual_score') or '—'}"
             )
 
-    # ---- Attendance ----
+    # ---- Attendance (ABAC: only own) ----
     with tabs[3]:
+        require(user, "view_own_attendance", {"student_id": user["_id"]})
         att = student_attendance(user["_id"])
         if not att:
             st.info("لا توجد سجلات حضور")
         for a in att:
             st.write(f"- {a['date']}: {a['status']}")
 
+
 # =========================================================
-# UI — PARENT (الولي)
+# UI — PARENT (الولي) — محروس + ABAC
 # =========================================================
 def render_parent(user):
+    require(user, "view_child")
     st.title("👨‍👩‍👧 فضاء الولي")
     children_ids = user.get("extra", {}).get("children", [])
     if not children_ids:
@@ -1040,10 +1318,14 @@ def render_parent(user):
     name = st.selectbox("اختر الابن", list(names.keys()), key="parent_child")
     child = names[name]
 
+    # ABAC: تأكيد أن الطفل مرتبط بهذا الولي
+    require(user, "view_child", {"child_id": child["_id"]})
+
     tabs = st.tabs(["📊 النتائج", "🕒 الحضور", "📚 الدروس", "✉️ مراسلة"])
 
     # ---- Results ----
     with tabs[0]:
+        require(user, "view_own_results", {"student_id": child["_id"]})
         results = student_results(child["_id"])
         if not results:
             st.info("لا توجد نتائج")
@@ -1057,6 +1339,7 @@ def render_parent(user):
 
     # ---- Attendance ----
     with tabs[1]:
+        require(user, "view_own_attendance", {"student_id": child["_id"]})
         att = student_attendance(child["_id"])
         if not att:
             st.info("لا توجد سجلات حضور")
@@ -1073,6 +1356,7 @@ def render_parent(user):
 
     # ---- Messages ----
     with tabs[3]:
+        require(user, "send_message")
         st.subheader("مراسلة الإدارة أو الأستاذ")
         teachers = list_school_users(user["school_id"], role="teacher")
         if teachers:
@@ -1081,14 +1365,16 @@ def render_parent(user):
             subject = st.text_input("الموضوع", key="msg_subject")
             body = st.text_area("الرسالة", key="msg_body")
             if st.button("إرسال", key="btn_send_msg"):
-                send_message(user["_id"], t_names[tname]["_id"], subject, body)
+                send_message(user["_id"], t_names[tname]["_id"],
+                             subject, body, actor=user)
                 st.success("تم الإرسال")
         else:
             st.warning("لا يوجد أساتذة")
 # =========================================================
-# UI — INSPECTOR (المفتش)
+# UI — INSPECTOR (المفتش) — محروس
 # =========================================================
 def render_inspector(user):
+    require(user, "view_school")
     st.title("🔍 فضاء المفتش")
     schools = list_schools()
     if not schools:
@@ -1120,6 +1406,7 @@ def render_inspector(user):
 
     # ---- Notes ----
     with tabs[2]:
+        require(user, "manage_inspector_notes")
         st.subheader("إضافة ملاحظة / توصية")
         note = st.text_area("نص الملاحظة", key="insp_note")
         if st.button("حفظ الملاحظة", key="btn_save_note"):
@@ -1130,6 +1417,8 @@ def render_inspector(user):
                     "note": note,
                     "at": datetime.utcnow(),
                 })
+                audit(user, "inspector_note_added", entity_type="inspector_note",
+                      new={"school_id": str(school_id)})
                 st.success("تم الحفظ")
         st.divider()
         st.subheader("ملاحظاتي السابقة")
@@ -1141,6 +1430,7 @@ def render_inspector(user):
 
     # ---- Resources ----
     with tabs[3]:
+        require(user, "manage_resources")
         st.subheader("مشاركة مورد تربوي")
         title = st.text_input("عنوان المورد", key="insp_res_title")
         body = st.text_area("الوصف / الرابط", key="insp_res_body")
@@ -1152,16 +1442,20 @@ def render_inspector(user):
                     "body": body,
                     "at": datetime.utcnow(),
                 })
+                audit(user, "resource_published", entity_type="resource",
+                      new={"title": title})
                 st.success("تم النشر")
         st.divider()
         st.subheader("موارد المفتشين")
         for r in db["resources"].find().sort("at", -1).limit(20):
             st.write(f"- **{r['title']}**")
 
+
 # =========================================================
-# UI — STAFF (الموظف الإداري)
+# UI — STAFF (الموظف الإداري) — محروس
 # =========================================================
 def render_staff(user):
+    require(user, "manage_own_tasks")
     st.title("💼 فضاء الموظف الإداري")
 
     tabs = st.tabs(["📋 مهامي", "🕒 حضوري", "📄 وثائقي", "✉️ طلباتي"])
@@ -1178,6 +1472,7 @@ def render_staff(user):
 
     # ---- Attendance ----
     with tabs[1]:
+        require(user, "view_own_attendance", {"student_id": user["_id"]})
         att = student_attendance(user["_id"])
         if not att:
             st.info("لا توجد سجلات")
@@ -1186,6 +1481,7 @@ def render_staff(user):
 
     # ---- Documents ----
     with tabs[2]:
+        require(user, "manage_own_documents")
         st.subheader("الوثائق")
         file = st.file_uploader("رفع وثيقة", key="staff_doc")
         if file and st.button("حفظ", key="btn_save_doc"):
@@ -1197,6 +1493,8 @@ def render_staff(user):
                     "path": path,
                     "at": datetime.utcnow(),
                 })
+                audit(user, "staff_document_uploaded", entity_type="staff_document",
+                      new={"filename": file.name})
                 st.success("تم الحفظ")
             except Exception as e:
                 st.error(str(e))
@@ -1207,18 +1505,21 @@ def render_staff(user):
 
     # ---- Requests ----
     with tabs[3]:
+        require(user, "send_request")
         st.subheader("إرسال طلب إداري")
         subject = st.text_input("موضوع الطلب", key="req_subject")
         body = st.text_area("التفاصيل", key="req_body")
         if st.button("إرسال", key="btn_send_req"):
             if subject:
-                send_message(user["_id"], user["school_id"], subject, body)
+                send_message(user["_id"], user["school_id"], subject, body, actor=user)
                 st.success("تم الإرسال")
 
+
 # =========================================================
-# UI — INNOVATION (مرصد الابتكار التربوي)
+# UI — INNOVATION (مرصد الابتكار التربوي) — محروس
 # =========================================================
 def render_innovation(user):
+    require(user, "view_innovation")
     st.title("💡 المرصد التربوي للابتكار")
     st.caption("منصة لتسجيل التجارب التربوية المبتكرة ومشاركتها")
 
@@ -1226,6 +1527,7 @@ def render_innovation(user):
 
     # ---- New ----
     with tabs[0]:
+        require(user, "manage_innovation")
         title = st.text_input("عنوان التجربة", key="in_title")
         problem = st.text_area("المشكلة التعليمية", key="in_problem")
         solution = st.text_area("الحل المقترح", key="in_solution")
@@ -1236,7 +1538,7 @@ def render_innovation(user):
             if title and problem and solution:
                 create_innovation(
                     user["_id"], title, problem, solution,
-                    subject, level, wilaya
+                    subject, level, wilaya, actor=user
                 )
                 st.success("تم حفظ التجربة")
                 st.rerun()
@@ -1264,7 +1566,6 @@ def render_innovation(user):
                     st.write(f"**الولاية:** {inn['wilaya']}")
                 st.caption(f"عدد المراجعات: {len(inn.get('reviews', []))}")
 
-                # Status update for owner / innovation role
                 if inn["author_id"] == user["_id"] or user["role"] == "innovation":
                     new_status = st.selectbox(
                         "تحديث الحالة",
@@ -1273,15 +1574,14 @@ def render_innovation(user):
                         key=f"st_{inn['_id']}"
                     )
                     if st.button("تحديث", key=f"upd_{inn['_id']}"):
-                        update_innovation_status(inn["_id"], new_status)
+                        update_innovation_status(inn["_id"], new_status, actor=user)
                         st.success("تم التحديث")
                         st.rerun()
 
-                # Review
                 rating = st.slider("تقييم", 1, 5, 4, key=f"rt_{inn['_id']}")
                 note = st.text_input("ملاحظة", key=f"nt_{inn['_id']}")
                 if st.button("إضافة مراجعة", key=f"rv_{inn['_id']}"):
-                    add_innovation_review(inn["_id"], user["_id"], rating, note)
+                    add_innovation_review(inn["_id"], user["_id"], rating, note, actor=user)
                     st.success("تمت الإضافة")
                     st.rerun()
 
@@ -1297,10 +1597,12 @@ def render_innovation(user):
         for r in results[:20]:
             st.write(f"- **{r['title']}** ({r['status']})")
 
+
 # =========================================================
-# UI — DIRECTORATE (مديرية التربية للولاية)
+# UI — DIRECTORATE (مديرية التربية للولاية) — محروس
 # =========================================================
 def render_directorate(user):
+    require(user, "view_wilaya")
     st.title("🏛️ مديرية التربية للولاية")
     wilaya = st.text_input("الولاية", value="وهران", key="dir_wilaya")
     stats = wilaya_stats(wilaya)
@@ -1322,10 +1624,12 @@ def render_directorate(user):
             cc2.metric("الأساتذة", ss["teachers"])
             cc3.metric("الأقسام", ss["classrooms"])
 
+
 # =========================================================
-# UI — MINISTRY (الوزارة + خريطة)
+# UI — MINISTRY (الوزارة + خريطة) — محروس
 # =========================================================
 def render_ministry(user):
+    require(user, "view_national")
     st.title("🇩🇿 لوحة الوزارة الوطنية (تجريبية)")
     stats = national_stats()
 
@@ -1341,7 +1645,6 @@ def render_ministry(user):
     if not schools:
         st.info("لا توجد مؤسسات")
     else:
-        # خريطة folium
         m = folium.Map(location=[28.0, 2.0], zoom_start=5)
         for s in schools:
             if s.get("lat") and s.get("lng"):
@@ -1365,14 +1668,16 @@ def render_ministry(user):
     for a in approved[:10]:
         st.write(f"- **{a['title']}** — {a.get('wilaya') or '—'}")
 
+
 # =========================================================
-# UI — ADMIN (المسؤول)
+# UI — ADMIN (المسؤول) — محروس
 # =========================================================
 def render_admin(user):
+    require(user, "*")
     st.title("👑 لوحة المسؤول")
 
     tabs = st.tabs(["📊 إحصائيات", "🏫 المؤسسات", "👥 المستخدمون",
-                    "⚠️ الطلبات المعلّقة"])
+                    "⚠️ الطلبات المعلّقة", "📜 سجل التدقيق"])
 
     with tabs[0]:
         stats = national_stats()
@@ -1396,7 +1701,7 @@ def render_admin(user):
         if st.button("إضافة", key="btn_add_school"):
             if name and code:
                 try:
-                    create_school(name, wilaya, level, code, lat, lng)
+                    create_school(name, wilaya, level, code, lat, lng, actor=user)
                     st.success("تمت الإضافة")
                     st.rerun()
                 except Exception as e:
@@ -1426,6 +1731,51 @@ def render_admin(user):
         for p in pending:
             st.write(f"- {p['full_name']} | {p['role']} | {p['email']}")
 
+    with tabs[4]:
+        st.subheader("📜 سجل التدقيق (آخر 100 عملية)")
+        logs = list(audit_col.find().sort("at", -1).limit(100))
+        if not logs:
+            st.info("لا توجد سجلات")
+        for log in logs:
+            ts = log.get("at")
+            ts_str = ts.strftime("%Y-%m-%d %H:%M:%S") if ts else "—"
+            st.write(
+                f"- `{ts_str}` | **{log.get('user_email') or '—'}** "
+                f"| `{log.get('action')}` | {log.get('entity_type') or '—'} "
+                f"| {log.get('status', 'ok')}"
+            )
+
+
+# =========================================================
+# SECURE ROUTE — موزع آمن يتحقق من الصلاحية قبل التنفيذ
+# =========================================================
+ROUTE_MAP = {
+    "👑 لوحة المسؤول":    (render_admin,       "*"),
+    "🏛️ مديرية التربية":  (render_directorate, "view_wilaya"),
+    "🇩🇿 الوزارة":         (render_ministry,    "view_national"),
+    "💡 الابتكار":        (render_innovation,  "view_innovation"),
+    "🏫 مدير المؤسسة":    (render_director,    "manage_school"),
+    "👨‍🏫 الأستاذ":        (render_teacher,     "manage_lessons"),
+    "🎒 التلميذ":         (render_student,     "view_own_lessons"),
+    "👨‍👩‍👧 الولي":          (render_parent,      "view_child"),
+    "🔍 المفتش":          (render_inspector,   "view_school"),
+    "💼 الموظف الإداري":  (render_staff,       "manage_own_tasks"),
+}
+
+def secure_route(user, menu: str):
+    """يتحقق من الصلاحية قبل استدعاء الفضاء"""
+    entry = ROUTE_MAP.get(menu)
+    if not entry:
+        st.title(f"مرحباً {user['full_name']}")
+        st.info("اختر من القائمة الجانبية")
+        return
+    fn, perm = entry
+    if not role_has(user.get("role", ""), perm):
+        deny(f"ليس لديك صلاحية الوصول إلى: {menu}")
+        return
+    fn(user)
+
+
 # =========================================================
 # MAIN — نقطة الدخول + Sidebar + Routing
 # =========================================================
@@ -1451,6 +1801,13 @@ def main():
         render_auth()
         return
 
+    # فحص الجلسة (idle timeout)
+    if not check_session_valid():
+        st.session_state["user"] = None
+        st.warning("انتهت الجلسة بسبب الخمول. الرجاء تسجيل الدخول مجدداً.")
+        st.rerun()
+
+    touch_session()
     user = st.session_state["user"]
 
     # Sidebar
@@ -1460,7 +1817,6 @@ def main():
         st.caption(f"الدور: `{user['role']}`")
         st.divider()
 
-        # القائمة حسب الدور
         menu_options = []
 
         if user["role"] == "admin":
@@ -1515,33 +1871,12 @@ def main():
 
         st.divider()
         if st.button("🚪 تسجيل الخروج", key="btn_logout"):
+            audit(user, "logout", entity_type="user", entity_id=user["_id"])
             st.session_state["user"] = None
             st.rerun()
 
-    # Routing
-    if menu == "🏫 مدير المؤسسة":
-        render_director(user)
-    elif menu == "👨‍🏫 الأستاذ":
-        render_teacher(user)
-    elif menu == "🎒 التلميذ":
-        render_student(user)
-    elif menu == "👨‍👩‍👧 الولي":
-        render_parent(user)
-    elif menu == "🔍 المفتش":
-        render_inspector(user)
-    elif menu == "💼 الموظف الإداري":
-        render_staff(user)
-    elif menu == "💡 الابتكار":
-        render_innovation(user)
-    elif menu == "🏛️ مديرية التربية":
-        render_directorate(user)
-    elif menu == "🇩🇿 الوزارة":
-        render_ministry(user)
-    elif menu == "👑 لوحة المسؤول":
-        render_admin(user)
-    else:
-        st.title(f"مرحباً {user['full_name']}")
-        st.info("اختر من القائمة الجانبية")
+    # Routing الآمن
+    secure_route(user, menu)
 
 
 # =========================================================
